@@ -1,0 +1,11 @@
+#!/bin/sh
+# Desktop services, started by rcS: udev (gives X/libinput the device properties it needs).
+echo > /proc/sys/kernel/hotplug 2>/dev/null           # udev takes over from mdev
+UDEVD=$(command -v udevd || ls /usr/lib/udev/udevd /lib/udev/udevd 2>/dev/null | head -n 1)
+mkdir -p /run/udev /var/lib/xkb /run/dbus /var/lib/dbus
+dbus-uuidgen --ensure 2>/dev/null     # session bus needs a machine id
+[ -n "$UDEVD" ] && "$UDEVD" --daemon
+udevadm trigger --action=add --type=subsystems 2>/dev/null
+udevadm trigger --action=add --type=devices 2>/dev/null
+udevadm settle --timeout=10 2>/dev/null
+exit 0

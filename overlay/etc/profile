@@ -1,0 +1,5 @@
+export PATH=/usr/bin
+export PS1='\[\e[1;31m\]\u@\h\[\e[0m\]:\w\$ '
+export PYTHONDONTWRITEBYTECODE=1
+alias ll='ls -lah'
+for f in /etc/profile.d/*.sh; do [ -r "$f" ] && . "$f"; done

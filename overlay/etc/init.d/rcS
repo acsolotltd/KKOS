@@ -1,0 +1,22 @@
+#!/bin/sh
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts 2>/dev/null
+# do NOT hide /run/medium (the live boot medium, needed by kk-install): only mount tmpfs if it is not there
+grep -q ' /run/medium ' /proc/mounts || mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp; chmod 1777 /tmp
+mount -o remount,rw / 2>/dev/null
+mount -a 2>/dev/null     # installed systems: /boot/efi from /etc/fstab
+printf '\033[1;31m'; cat /etc/logo; printf '\033[0m'
+hostname -F /etc/hostname
+echo /sbin/mdev > /proc/sys/kernel/hotplug 2>/dev/null; mdev -s
+ip link set lo up
+# DHCP on every ethernet interface, in the background
+for i in $(ls /sys/class/net | grep -E '^(eth|en)'); do
+    ip link set "$i" up; udhcpc -b -q -i "$i" -p "/run/udhcpc.$i.pid" -s /usr/share/udhcpc/default.script
+done
+[ -x /etc/init.d/rc.desktop ] && /etc/init.d/rc.desktop     # desktop edition: udev + X prerequisites
+dmesg -n 3
+echo "KingKong is ready."

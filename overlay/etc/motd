@@ -1,0 +1,13 @@
+
+ _  __  ___   _   _    ____   _  __   ___    _   _    ____
+| |/ / |_ _| | \ | |  / ___| | |/ /  / _ \  | \ | |  / ___|
+| ' /   | |  |  \| | | |  _  | ' /  | | | | |  \| | | |  _
+| . \   | |  | |\  | | |_| | | . \  | |_| | | |\  | | |_| |
+|_|\_\ |___| |_| \_|  \____| |_|\_\  \___/  |_| \_|  \____|
+-----------------------------------------------------------
+  server edition  |  secure . scan . capture  |  mo install <package>
+
+  Package manager : mo install <package>   (mo search | update | upgrade | list)
+  Included        : nmap, Python 3.15
+  Default login   : root / kingkong   -> change it now with: passwd
+

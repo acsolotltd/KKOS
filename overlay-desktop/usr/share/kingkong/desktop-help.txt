@@ -1,0 +1,2 @@
+  Text console: Ctrl+Alt+F2 (back: Ctrl+Alt+F1)   Install to disk: kk-install   Packages: mo install <name>
+  Logs if something is wrong: /run/xorg.log  /run/session.log  (dmesg for the kernel)

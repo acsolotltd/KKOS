@@ -1,0 +1,7 @@
+root:x:0:
+tty:x:5:
+disk:x:6:
+wheel:x:10:root
+video:x:44:root
+input:x:104:root
+nobody:x:65534:

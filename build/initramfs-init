@@ -1,0 +1,50 @@
+#!/bin/busybox sh
+# Live-boot init: find the boot medium, mount rootfs.squashfs read-only, overlay a tmpfs, switch_root.
+# Everything is printed to the screen so a failure on real hardware is diagnosable.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs dev /dev
+exec 0</dev/console 1>/dev/console 2>&1
+cat <<'LOGO'
+
+ _  __  ___   _   _    ____   _  __   ___    _   _    ____
+| |/ / |_ _| | \ | |  / ___| | |/ /  / _ \  | \ | |  / ___|
+| ' /   | |  |  \| | | |  _  | ' /  | | | | |  \| | | |  _
+| . \   | |  | |\  | | |_| | | . \  | |_| | | |\  | | |_| |
+|_|\_\ |___| |_| \_|  \____| |_|\_\  \___/  |_| \_|  \____|
+-----------------------------------------------------------
+  server edition  -  booting...
+
+LOGO
+rescue() {   # rescue <message>
+    echo; echo "KingKong: $1"
+    echo "--- block devices (/proc/partitions):"; cat /proc/partitions
+    echo "--- last kernel messages:"; dmesg | tail -n 40
+    echo "--- Rescue shell. Try:  mount -t iso9660 /dev/sdX /cd   (sdX from the list above); exit = retry boot"
+    setsid cttyhack sh || sh
+}
+case " $(cat /proc/cmdline) " in *" kk.debug=1 "*) rescue "debug mode (kk.debug=1): stopping before the boot medium search" ;; esac
+
+mkdir -p /cd /ro /rw /new
+found=0
+echo "Looking for the boot medium (a USB stick can take up to 45 s to appear)..."
+n=0
+while [ $n -lt 45 ] && [ $found = 0 ]; do
+    for dev in /dev/sr* /dev/vd?* /dev/sd?* /dev/nvme?n?p* /dev/nvme?n? /dev/mmcblk?p* /dev/mmcblk?; do
+        [ -b "$dev" ] || continue
+        mount -t iso9660 -o ro "$dev" /cd 2>/dev/null || continue
+        if [ -f /cd/kingkong/rootfs.squashfs ]; then found=1; echo "Boot medium: $dev"; break; fi
+        umount /cd
+    done
+    [ $found = 1 ] && break
+    n=$((n+1)); printf '.'; sleep 1
+done
+echo
+[ $found = 1 ] || rescue "boot medium not found after 45 s. Is it a USB stick written with dd? Is the BIOS in AHCI (not RAID) mode?"
+
+mount -t squashfs -o loop,ro /cd/kingkong/rootfs.squashfs /ro || rescue "cannot mount the root filesystem image"
+mount -t tmpfs tmpfs /rw; mkdir /rw/up /rw/work
+mount -t overlay overlay -o lowerdir=/ro,upperdir=/rw/up,workdir=/rw/work /new || rescue "overlay mount failed"
+mkdir -p /new/run/medium; mount --move /cd /new/run/medium
+mount --move /proc /new/proc; mount --move /sys /new/sys; mount --move /dev /new/dev
+echo "Starting KingKong..."
+exec switch_root /new /sbin/init

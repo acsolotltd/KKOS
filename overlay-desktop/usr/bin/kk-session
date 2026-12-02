@@ -1,0 +1,43 @@
+#!/bin/sh
+# Starts Xorg on this VT, then the desktop (XFCE when installed, otherwise a plain terminal).
+# Messages go to the screen AND (if present) the serial port, so they show up in QEMU tests too.
+say() { echo "[kk] $*" > /dev/console 2>/dev/null; [ -c /dev/ttyS0 ] && ( echo "[kk] $*" > /dev/ttyS0 2>/dev/null & ); }
+export HOME=/root USER=root LOGNAME=root SHELL=/bin/sh PATH=/usr/bin
+export XDG_RUNTIME_DIR=/run/user/0 XDG_SESSION_TYPE=x11 LANG=C.UTF-8
+mkdir -p "$XDG_RUNTIME_DIR" /tmp/.X11-unix /var/lib/xkb; chmod 700 "$XDG_RUNTIME_DIR"; chmod 1777 /tmp/.X11-unix
+
+# the kernel needs a moment to create the display device on some machines
+i=0; while [ $i -lt 20 ] && [ ! -e /dev/dri/card0 ] && [ ! -e /dev/fb0 ]; do sleep 0.5; i=$((i+1)); done
+if [ ! -e /dev/dri/card0 ] && [ ! -e /dev/fb0 ]; then
+    say "no display device (/dev/dri/card0, /dev/fb0): was the machine booted in UEFI mode? (see /usr/share/kingkong/desktop-help.txt)"
+    sleep 5; exit 1
+fi
+say "starting Xorg"
+Xorg :0 vt1 -keeptty -nolisten tcp -ac -noreset > /run/xorg.log 2>&1 &
+XPID=$!
+i=0; while [ $i -lt 150 ] && [ ! -S /tmp/.X11-unix/X0 ]; do
+    kill -0 $XPID 2>/dev/null || break
+    sleep 0.2; i=$((i+1))
+done
+if [ ! -S /tmp/.X11-unix/X0 ]; then
+    say "Xorg failed to start; last errors (full log: /run/xorg.log):"
+    grep -E '\(EE\)|\(WW\)' /run/xorg.log | tail -n 15 > /dev/console 2>&1
+    sleep 5; exit 1
+fi
+export DISPLAY=:0
+say "starting desktop session"
+
+terminal_loop() { while kill -0 $XPID 2>/dev/null; do st -g 160x48+0+0 -e /usr/bin/kk-shell; done; }
+if [ -x /usr/bin/startxfce4 ]; then
+    T0=$(date +%s)
+    startxfce4 > /run/session.log 2>&1
+    if [ $(( $(date +%s) - T0 )) -lt 8 ]; then      # crashed right away: do not leave a blank screen
+        say "XFCE exited after less than 8 s (log: /run/session.log); falling back to a terminal"
+        tail -n 15 /run/session.log > /dev/console 2>&1
+        terminal_loop
+    fi
+else
+    terminal_loop            # no desktop environment installed (stage X1)
+fi
+kill $XPID 2>/dev/null
+say "session ended"; sleep 3

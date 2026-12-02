@@ -1,0 +1,7 @@
+#!/bin/sh
+# tty1 launcher. Live system + desktop installed: log straight into the desktop session.
+# Installed system: a normal password login (the desktop then starts from /etc/profile.d).
+if [ -x /usr/bin/kk-session ] && grep -q ' /run/medium ' /proc/mounts; then
+    exec /sbin/getty -n -l /usr/bin/kk-session 38400 tty1
+fi
+exec /sbin/getty 38400 tty1

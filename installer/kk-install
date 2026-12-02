@@ -1,0 +1,357 @@
+#!/usr/bin/python3
+"""kk-install - install KingKong from the live system to a disk (UEFI + GPT).
+
+Layout:  p1 = 512 MiB FAT32 EFI system partition (EFI/BOOT/BOOTX64.EFI = the kernel's EFI stub)
+         p2 = ext4 root, GPT partition label "kingkong-root"
+The kernel has a built-in command line (root=PARTLABEL=kingkong-root ...), so no bootloader and no
+initramfs are needed on the installed system.  Secure Boot must be OFF (the kernel is unsigned).
+
+    kk-install                              interactive
+    kk-install --dry-run --disk /dev/sda    show the plan, change nothing
+    kk-install --disk /dev/sda --hostname kk --password-stdin --yes     unattended
+"""
+import argparse, fcntl, getpass, os, re, shutil, struct, subprocess, sys, time, uuid, zlib
+from pathlib import Path
+
+SYS = Path("/sys")
+MOUNTS = Path("/proc/mounts")
+MEDIUM = "/run/medium"
+ESP_MIB = 512
+MIN_DISK_BYTES = 2 * 1024**3
+ROOT_LABEL = "kingkong-root"
+ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+LINUX_TYPE = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+SKIP_PREFIXES = ("loop", "ram", "sr", "fd", "zram", "dm-", "md", "nbd")
+BLKRRPART = 0x125F
+
+
+class InstallError(Exception):
+    pass
+
+
+# ----------------------------------------------------------------- disk discovery
+def read(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+def part_path(disk, n):
+    """/dev/sda -> /dev/sda1 ; /dev/nvme0n1 -> /dev/nvme0n1p1"""
+    return f"{disk}p{n}" if disk[-1].isdigit() else f"{disk}{n}"
+
+
+def parent_disk(name):
+    """'sda1' -> 'sda'; 'nvme0n1p2' -> 'nvme0n1'; whole disks map to themselves (via sysfs)."""
+    p = SYS / "class/block" / name
+    if (p / "partition").exists():
+        return os.path.basename(os.path.dirname(os.path.realpath(p)))
+    return name
+
+
+def _mount_sources():
+    for line in read(MOUNTS).splitlines():
+        f = line.split()
+        if len(f) >= 2 and f[0].startswith("/dev/"):
+            yield os.path.basename(os.path.realpath(f[0])), f[1]
+
+
+def live_medium_disk():
+    """The disk we are booted from (the USB stick / CD), or None."""
+    for name, mp in _mount_sources():
+        if mp == MEDIUM:
+            return parent_disk(name)
+    return None
+
+
+def mounted_partitions(disk):
+    return [mp for name, mp in _mount_sources() if parent_disk(name) == disk]
+
+
+def list_disks():
+    boot = live_medium_disk()
+    out = []
+    for d in sorted((SYS / "block").iterdir()):
+        n = d.name
+        if n.startswith(SKIP_PREFIXES):
+            continue
+        sector = int(read(d / "queue/logical_block_size", "512") or 512)
+        size = int(read(d / "size", "0") or 0) * 512
+        why = ""
+        if n == boot:
+            why = "this is the live boot medium"
+        elif size < MIN_DISK_BYTES:
+            why = "smaller than 2 GiB"
+        elif mounted_partitions(n):
+            why = "has mounted partitions"
+        out.append({"name": n, "dev": f"/dev/{n}", "size": size, "sector": sector,
+                    "model": read(d / "device/model", "unknown"),
+                    "removable": read(d / "removable") == "1", "why": why})
+    return out
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024
+
+
+# ----------------------------------------------------------------- GPT
+def gpt_layout(total_sectors, sector=512, esp_mib=ESP_MIB):
+    """Returns dict with partition LBAs. 1 MiB alignment."""
+    align = (1 << 20) // sector
+    entries_sectors = (128 * 128 + sector - 1) // sector
+    last = total_sectors - 1
+    last_usable = last - entries_sectors - 1
+    first_usable = 2 + entries_sectors
+    esp_start = align
+    esp_end = esp_start + (esp_mib << 20) // sector - 1
+    root_start = esp_end + 1
+    root_end = ((last_usable + 1) // align) * align - 1
+    if root_end - root_start < (1 << 30) // sector:
+        raise InstallError("disk too small for the root partition (need >= ~1 GiB after the ESP)")
+    return dict(sector=sector, last=last, entries_sectors=entries_sectors, first_usable=first_usable,
+                last_usable=last_usable, esp=(esp_start, esp_end), root=(root_start, root_end))
+
+
+def build_gpt(total_sectors, sector, disk_guid, esp_guid, root_guid, esp_mib=ESP_MIB):
+    """Returns [(byte_offset, bytes)] to write: protective MBR, primary + backup GPT."""
+    L = gpt_layout(total_sectors, sector, esp_mib)
+
+    def entry(tp, guid, lo_hi, name):
+        return struct.pack("<16s16sQQQ72s", tp.bytes_le, guid.bytes_le, lo_hi[0], lo_hi[1], 0,
+                           name.encode("utf-16le").ljust(72, b"\0"))
+
+    entries = (entry(ESP_TYPE, esp_guid, L["esp"], "EFI System")
+               + entry(LINUX_TYPE, root_guid, L["root"], ROOT_LABEL)).ljust(128 * 128, b"\0")
+    ecrc = zlib.crc32(entries) & 0xFFFFFFFF
+
+    def header(my, alt, entries_lba):
+        def pack(crc):
+            return struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x00010000, 92, crc, 0, my, alt,
+                               L["first_usable"], L["last_usable"], disk_guid.bytes_le,
+                               entries_lba, 128, 128, ecrc)
+        h = pack(0)
+        return pack(zlib.crc32(h) & 0xFFFFFFFF).ljust(sector, b"\0")
+
+    mbr = bytearray(sector)
+    mbr[446:462] = struct.pack("<B3sB3sII", 0, b"\x00\x02\x00", 0xEE, b"\xff\xff\xff", 1,
+                               min(total_sectors - 1, 0xFFFFFFFF))
+    mbr[510:512] = b"\x55\xaa"
+    last, es = L["last"], L["entries_sectors"]
+    return [(0, bytes(mbr)),
+            (1 * sector, header(1, last, 2)),
+            (2 * sector, entries),
+            ((last - es) * sector, entries),
+            (last * sector, header(last, 1, last - es))], L
+
+
+def write_gpt(dev, total_sectors, sector, esp_mib=ESP_MIB):
+    guids = [uuid.uuid4() for _ in range(3)]
+    writes, L = build_gpt(total_sectors, sector, *guids, esp_mib=esp_mib)
+    fd = os.open(dev, os.O_RDWR)
+    try:
+        os.pwrite(fd, b"\0" * (1 << 20), 0)                       # wipe old boot code / signatures
+        os.pwrite(fd, b"\0" * (1 << 20), max(0, (total_sectors * sector) - (1 << 20)))
+        for off, data in writes:
+            os.pwrite(fd, data, off)
+        os.fsync(fd)
+        try:
+            fcntl.ioctl(fd, BLKRRPART)                             # tell the kernel to re-read
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+    return L
+
+
+# ----------------------------------------------------------------- config text
+def make_fstab(root_uuid, esp_uuid):
+    return ("# <device>  <mount>  <type>  <options>  <dump>  <pass>\n"
+            f"UUID={root_uuid} / ext4 defaults,noatime 0 1\n"
+            f"UUID={esp_uuid} /boot/efi vfat umask=0077 0 2\n"
+            "proc /proc proc defaults 0 0\n"
+            "sysfs /sys sysfs defaults 0 0\n")
+
+
+def set_root_hash(shadow, pwhash):
+    days = str(int(time.time() // 86400))
+    out, done = [], False
+    for line in shadow.splitlines():
+        f = line.split(":")
+        if f[0] == "root" and len(f) >= 3:
+            f[1], f[2], done = pwhash, days, True
+            line = ":".join(f)
+        out.append(line)
+    if not done:
+        out.append(f"root:{pwhash}:{days}:0:99999:7:::")
+    return "\n".join(out) + "\n"
+
+
+def valid_hostname(h):
+    return bool(re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?", h or ""))
+
+
+# ----------------------------------------------------------------- doing things
+def run(cmd, **kw):
+    print("   $", " ".join(map(str, cmd)), flush=True)
+    try:
+        return subprocess.run(cmd, check=True, text=True, **kw)
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        raise InstallError(f"command failed: {' '.join(map(str, cmd))} ({e})")
+
+
+def blkid_uuid(dev):
+    out = subprocess.run(["blkid", dev], capture_output=True, text=True).stdout
+    m = re.search(r'UUID="([^"]+)"', out)
+    if not m:
+        raise InstallError(f"cannot read the filesystem UUID of {dev}")
+    return m.group(1)
+
+
+def hash_password(pw):
+    r = subprocess.run(["openssl", "passwd", "-6", "-stdin"], input=pw + "\n",
+                       capture_output=True, text=True)
+    if r.returncode or not r.stdout.startswith("$6$"):
+        raise InstallError("openssl could not hash the password")
+    return r.stdout.strip()
+
+
+def wait_for(paths, seconds=20):
+    end = time.time() + seconds
+    while time.time() < end:
+        if all(os.path.exists(p) for p in paths):
+            return
+        time.sleep(0.25)
+    raise InstallError(f"the kernel did not create {', '.join(paths)}")
+
+
+def install(d, hostname, password, esp_mib=ESP_MIB):
+    dev, pesp, proot = d["dev"], part_path(d["dev"], 1), part_path(d["dev"], 2)
+    src_img = Path(MEDIUM) / "kingkong/rootfs.squashfs"
+    kernel = Path(MEDIUM) / "boot/vmlinuz"
+    for f in (src_img, kernel):
+        if not f.exists():
+            raise InstallError(f"{f} not found (are you running the live system?)")
+    pwhash = hash_password(password)
+    mounts = []
+    src, dst = Path("/mnt/kk-src"), Path("/mnt/kk-target")
+    try:
+        print("[1/7] partitioning", dev)
+        write_gpt(dev, d["size"] // d["sector"], d["sector"], esp_mib)
+        wait_for([pesp, proot])
+        print("[2/7] creating filesystems")
+        run(["mkfs.vfat", "-F", "32", "-n", "KKBOOT", pesp])
+        root_uuid = str(uuid.uuid4())
+        run(["mkfs.ext4", "-F", "-q", "-L", "kingkong", "-U", root_uuid, proot])
+        esp_uuid = blkid_uuid(pesp)
+        print("[3/7] mounting")
+        for p in (src, dst):
+            p.mkdir(parents=True, exist_ok=True)
+        run(["mount", "-t", "squashfs", "-o", "loop,ro", str(src_img), str(src)]); mounts.append(src)
+        run(["mount", "-t", "ext4", proot, str(dst)]); mounts.append(dst)
+        print("[4/7] copying the system (this takes a minute)")
+        run(["cp", "-a", f"{src}/.", f"{dst}/"])
+        (dst / "boot/efi").mkdir(parents=True, exist_ok=True)
+        run(["mount", "-t", "vfat", pesp, str(dst / "boot/efi")]); mounts.append(dst / "boot/efi")
+        print("[5/7] configuring")
+        (dst / "etc/hostname").write_text(hostname + "\n")
+        (dst / "etc/fstab").write_text(make_fstab(root_uuid, esp_uuid))
+        sh = dst / "etc/shadow"
+        sh.write_text(set_root_hash(sh.read_text() if sh.exists() else "", pwhash))
+        sh.chmod(0o600)
+        print("[6/7] installing the boot entry")
+        shutil.copy2(kernel, dst / "boot/vmlinuz")
+        (dst / "boot/efi/EFI/BOOT").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(kernel, dst / "boot/efi/EFI/BOOT/BOOTX64.EFI")
+        print("[7/7] syncing")
+        run(["sync"])
+    finally:
+        for m in reversed(mounts):
+            subprocess.run(["umount", str(m)], check=False)
+
+
+# ----------------------------------------------------------------- UI
+def choose_disk(disks):
+    usable = [d for d in disks if not d["why"]]
+    print("\nDisks:")
+    for i, d in enumerate(disks, 1):
+        note = f"   [not available: {d['why']}]" if d["why"] else ""
+        rem = " (removable)" if d["removable"] else ""
+        print(f"  {i}) {d['dev']:<14} {human(d['size']):>10}  {d['model']}{rem}{note}")
+    if not usable:
+        raise InstallError("no disk is available for installation")
+    while True:
+        s = input("\nInstall to which disk number? ").strip()
+        if s.isdigit() and 1 <= int(s) <= len(disks) and not disks[int(s) - 1]["why"]:
+            return disks[int(s) - 1]
+        print("Pick one of the available disks.")
+
+
+def print_plan(d, esp_mib):
+    L = gpt_layout(d["size"] // d["sector"], d["sector"], esp_mib)
+    s = d["sector"]
+    print(f"\n  {d['dev']}  {human(d['size'])}  {d['model']}")
+    print(f"    {part_path(d['dev'], 1)}  EFI system   FAT32  {human((L['esp'][1] - L['esp'][0] + 1) * s)}")
+    print(f"    {part_path(d['dev'], 2)}  root '{ROOT_LABEL}'  ext4   {human((L['root'][1] - L['root'][0] + 1) * s)}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="kk-install", description="Install KingKong to disk (UEFI/GPT)")
+    ap.add_argument("--disk", help="target disk, e.g. /dev/sda")
+    ap.add_argument("--hostname")
+    ap.add_argument("--password-stdin", action="store_true", help="read the root password from stdin")
+    ap.add_argument("--esp-mib", type=int, default=ESP_MIB)
+    ap.add_argument("--yes", action="store_true", help="do not ask for confirmation (needs --disk)")
+    ap.add_argument("--dry-run", action="store_true", help="show the plan only")
+    a = ap.parse_args(argv)
+    try:
+        if not a.dry_run:
+            if os.geteuid() != 0:
+                raise InstallError("run as root")
+            if not (SYS / "firmware/efi").exists():
+                raise InstallError("this machine booted in legacy BIOS mode; KingKong installs on UEFI only "
+                                   "(boot the USB stick in UEFI mode, with Secure Boot off)")
+        print("KingKong installer -- this ERASES the chosen disk.")
+        disks = list_disks()
+        if a.disk:
+            d = next((x for x in disks if x["dev"] == a.disk), None)
+            if not d:
+                raise InstallError(f"{a.disk}: no such disk")
+            if d["why"]:
+                raise InstallError(f"{a.disk}: {d['why']}")
+        else:
+            d = choose_disk(disks)
+        print_plan(d, a.esp_mib)
+        if a.dry_run:
+            print("\n(dry run: nothing was changed)")
+            return 0
+        if not a.yes:
+            if input(f"\nType '{d['name']}' to ERASE {d['dev']} and install: ").strip() != d["name"]:
+                raise InstallError("not confirmed; nothing was changed")
+        hostname = a.hostname or (input("Hostname [kingkong]: ").strip() or "kingkong")
+        if not valid_hostname(hostname):
+            raise InstallError("invalid hostname")
+        if a.password_stdin:
+            pw = sys.stdin.readline().rstrip("\n")
+        else:
+            pw = getpass.getpass("Root password: ")
+            if pw != getpass.getpass("Again: "):
+                raise InstallError("passwords differ")
+        if not pw:
+            raise InstallError("empty password")
+        install(d, hostname, pw, a.esp_mib)
+        print("\nDone. Remove the install medium and reboot. (Secure Boot must be off.)")
+        return 0
+    except InstallError as e:
+        print(f"kk-install: {e}", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print("\ncancelled", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

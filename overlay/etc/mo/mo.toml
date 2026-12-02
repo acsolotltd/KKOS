@@ -1,0 +1,4 @@
+# mo repositories. `mo update` fetches <url>/index.json
+[[repos]]
+name = "kingkong-core"
+url  = "https://repo.kingkong.example/x86_64"   # <- replace with your real mirror
