@@ -30,7 +30,7 @@ jobs:
       - name: Install OS Build Dependencies
         run: |
           sudo apt-get update
-          sudo SKIP_VERIFY=1 make server
+          SKIP_VERIFY=1 make server
 
       - name: Publish ISO to GitHub Releases
         env:
