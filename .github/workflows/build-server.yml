@@ -1,4 +1,4 @@
-name: KingKong ISO build
+name: KingKong ISO Build
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
       - master
 
 permissions:
-  contents: write 
+  contents: write
 
 jobs:
   build-os:
@@ -14,7 +14,7 @@ jobs:
 
     steps:
       - name: Checkout OS Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Generate Release Version Tag
         id: vars
@@ -24,23 +24,18 @@ jobs:
 
       - name: Free Up Runner Disk Space
         run: |
-          sudo rm -rf work/
+          sudo rm -rf  work/
           df -h
 
       - name: Install OS Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y live-build xorriso isolinux syslinux-utils
-
-      - name: Configure and Build Linux ISO
-        run: |
-          # Compile the bootable ISO
-          SKIP_VERIFY=1 make server
+          sudo SKIP_VERIFY=1 make server
 
       - name: Publish ISO to GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.vars.outputs.tag }}
-          name: "KingKong OS (${{ steps.vars.outputs.tag }})"
-          body: "Automated build from commit ${{ github.sha }}"
-          files: work/*.iso
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.vars.outputs.tag }}" build/*.iso \
+            --title "KingKong OS (${{ steps.vars.outputs.tag }})" \
+            --notes "Automated build from commit ${{ github.sha }}"
