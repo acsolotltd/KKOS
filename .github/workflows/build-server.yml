@@ -31,12 +31,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt install -y build-essential bison flex m4 bc cpio file curl xz-utils bzip2 patch perl  pkg-config ninja-build meson python3 libelf-dev libssl-dev squashfs-tools xorriso mtools  grub-pc-bin grub-efi-amd64-bin qemu-system-x86 openssl
-          SKIP_VERIFY=1 make server
+          SKIP_VERIFY=1 make server  -j$(nproc)
 
       - name: Publish ISO to GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ steps.vars.outputs.tag }}" build/*.iso \
+          gh release create "${{ steps.vars.outputs.tag }}" work/*.iso \
             --title "KingKong OS (${{ steps.vars.outputs.tag }})" \
             --notes "Automated build from commit ${{ github.sha }}"
